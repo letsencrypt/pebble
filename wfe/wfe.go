@@ -2577,7 +2577,7 @@ func (wfe *WebFrontEndImpl) updateChallenge(
 	}
 
 	// make a struct that all things we understand in challenge response
-	// in struct mode parser will reject unknown extensions.
+	// in strict mode parser will reject unknown extensions.
 	// When not in strict mode we still want to be strict about the legacy key
 	// authorization field not being present in the POST JSON, so we catch it too.
 	var chalResp struct {

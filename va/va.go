@@ -568,7 +568,7 @@ type dnsPersistIssueValue struct {
 	persistUntil  *time.Time
 }
 
-type dnsPersistHashedAccountURI struct {
+type dnsPersistAccountDigest struct {
 	hashAlg hash.Hash
 	value   string
 }
@@ -667,9 +667,9 @@ func parseDNSPersistIssueValues(issuerDomainName string, paramsRaw []string) (*d
 	return result, nil
 }
 
-// splitAccountURI accepts hashprefix and accounturi in TXT record,
+// splitAccountDigest accepts hashprefix and accounturi in TXT record,
 // split and parse it into hash algorithm and actual hash
-func splitAccountURI(accountdigest string) (*dnsPersistHashedAccountURI, error) {
+func splitAccountDigest(accountdigest string) (*dnsPersistAccountDigest, error) {
 	// calculate account hash format, as defined in draft-ietf-acme-dns-persist-03
 	temp := strings.Split(accountdigest, "/")
 	if len(temp) != 2 {
@@ -696,7 +696,7 @@ func splitAccountURI(accountdigest string) (*dnsPersistHashedAccountURI, error) 
 	default:
 		return nil, fmt.Errorf("accountdigest has unsupported hash algorithm %s", temp[0])
 	}
-	return &dnsPersistHashedAccountURI{
+	return &dnsPersistAccountDigest{
 		hashAlg: hashalg,
 		value:   observedhash,
 	}, nil
@@ -772,7 +772,7 @@ func (va VAImpl) validateDNSPersist01(task *vaTask) *core.ValidationRecord {
 			continue
 		}
 
-		hashedAccURI, err := splitAccountURI(params.accountDigest)
+		hashedAccURI, err := splitAccountDigest(params.accountDigest)
 		if err != nil {
 			syntaxErrs = append(syntaxErrs, fmt.Sprintf(
 				"Error parsing DNS-PERSIST-01 challenge TXT record with issuer-domain-name %q: %s", receivedIssuer, err.Error()))
@@ -789,18 +789,18 @@ func (va VAImpl) validateDNSPersist01(task *vaTask) *core.ValidationRecord {
 		}
 
 		key := []byte(base64.RawURLEncoding.EncodeToString(thumbprint))
-		accountidentsurffix := append(key, []byte(task.AccountURL)...)
+		accountIdentSuffix := append(key, []byte(task.AccountURL)...)
 
 		hashedAccURI.hashAlg.Reset()
 		globalAccHashIn := []byte{0x1, '*'} // global accountdigest, see Section 4.1
-		globalAccHashIn = append(globalAccHashIn, accountidentsurffix...)
+		globalAccHashIn = append(globalAccHashIn, accountIdentSuffix...)
 		hashedAccURI.hashAlg.Write(globalAccHashIn)
 		globalAccHashStr := base64.RawURLEncoding.EncodeToString(hashedAccURI.hashAlg.Sum(nil))
 
 		hashedAccURI.hashAlg.Reset()
 		perdomainAcchashIn := []byte{byte(len(validationTargetDomain))} // per domain accountdigest value
 		perdomainAcchashIn = append(perdomainAcchashIn, []byte(validationTargetDomain)...)
-		perdomainAcchashIn = append(perdomainAcchashIn, accountidentsurffix...)
+		perdomainAcchashIn = append(perdomainAcchashIn, accountIdentSuffix...)
 		hashedAccURI.hashAlg.Write(perdomainAcchashIn)
 		perdomainAcchashStr := base64.RawURLEncoding.EncodeToString(hashedAccURI.hashAlg.Sum(nil))
 

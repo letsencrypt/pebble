@@ -73,7 +73,7 @@ func TestValidateDNSPersist01(t *testing.T) {
 			"alg": "RS256",
 			"kid": "2011-04-29"
 			}` // example jwk to get thumbprint
-		perDomainHash = "unauthorizedsha-256/5SQm7n6tPh2-PlLbCKGnViTXX5z19SCN4cPGQHSk-kw"
+		perDomainHash = "sha-256/5SQm7n6tPh2-PlLbCKGnViTXX5z19SCN4cPGQHSk-kw"
 		globalaccHash = "sha-256/NpDnSwUthQK8zCgFdefYxAdAVPnygMLbs9US6oO-5ug"
 		validdigest   = "authority.example; accountdigest=sha-256/5SQm7n6tPh2-PlLbCKGnViTXX5z19SCN4cPGQHSk-kw"
 
@@ -335,7 +335,7 @@ func TestValidateDNSPersist01(t *testing.T) {
 			expectDetailSubstr: "not subdomain of",
 		},
 		{
-			name:          "wlidcard policy required using ancesterdomain even if auth itself isn't wildcard",
+			name:          "wildcard policy required using ancesterdomain even if auth itself isn't wildcard",
 			targetdomain:  "test.example.com",
 			challWildcard: false,
 			challTXTRecords: []string{
