@@ -16,6 +16,7 @@ const (
 	connectionErr            = errNS + "connection"
 	unauthorizedErr          = errNS + "unauthorized"
 	invalidContactErr        = errNS + "invalidContact"
+	incorrectResponse        = errNS + "incorrectResponse"
 	invalidProfileErr        = errNS + "invalidProfile"
 	unsupportedContactErr    = errNS + "unsupportedContact"
 	accountDoesNotExistErr   = errNS + "accountDoesNotExist"
@@ -121,6 +122,14 @@ func UnauthorizedProblem(detail string) *ProblemDetails {
 }
 
 func InvalidContactProblem(detail string) *ProblemDetails {
+	return &ProblemDetails{
+		Type:       invalidContactErr,
+		Detail:     detail,
+		HTTPStatus: http.StatusBadRequest,
+	}
+}
+
+func IncorrectResponseProblem(detail string) *ProblemDetails {
 	return &ProblemDetails{
 		Type:       invalidContactErr,
 		Detail:     detail,

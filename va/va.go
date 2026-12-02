@@ -113,7 +113,6 @@ type VAImpl struct {
 	strict             bool
 	customResolverAddr string
 	dnsClient          *dns.Client
-	AccountHashPrefix  string // exported so wfe can publish it in meta
 
 	// The VA having a DB client is indeed strange. This is only used to
 	// facilitate va.setOrderError changing the ARI related order replacement
@@ -126,7 +125,6 @@ func New(
 	httpPort, tlsPort int,
 	strict bool, customResolverAddr string,
 	db *db.MemoryStore,
-	accountHashPrefix string,
 ) *VAImpl {
 	va := &VAImpl{
 		log:                log,
@@ -138,7 +136,6 @@ func New(
 		strict:             strict,
 		customResolverAddr: customResolverAddr,
 		db:                 db,
-		AccountHashPrefix:  accountHashPrefix,
 	}
 
 	if customResolverAddr != "" {
@@ -565,10 +562,10 @@ func (va VAImpl) validateHTTP01(task *vaTask) *core.ValidationRecord {
 }
 
 type dnsPersistIssueValue struct {
-	issuerDomain string
-	accountURI   string
-	policy       string
-	persistUntil *time.Time
+	issuerDomain  string
+	accountDigest string
+	policy        string
+	persistUntil  *time.Time
 }
 
 type dnsPersistHashedAccountURI struct {
@@ -641,10 +638,12 @@ func parseDNSPersistIssueValues(issuerDomainName string, paramsRaw []string) (*d
 		// Note: according to RFC 8659 matching of tags is case insensitive.
 		switch canonicalTag {
 		case "accounturi":
+			return nil, fmt.Errorf("this CA does not accept raw accountURI for dns-persist-01")
+		case "accountdigest":
 			if value == "" {
-				return nil, fmt.Errorf("empty value provided for mandatory accounturi")
+				return nil, fmt.Errorf("empty value provided for mandatory accountdigest")
 			}
-			result.accountURI = value
+			result.accountDigest = value
 		case "policy":
 			// Per the dns-persist-01 specification, if the policy tag is
 			// present parameter's tag and defined values MUST be treated as
@@ -670,14 +669,11 @@ func parseDNSPersistIssueValues(issuerDomainName string, paramsRaw []string) (*d
 
 // splitAccountURI accepts hashprefix and accounturi in TXT record,
 // split and parse it into hash algorithm and actual hash
-func splitAccountURI(prefix string, accounturi string) (*dnsPersistHashedAccountURI, error) {
-	if !strings.HasPrefix(accounturi, prefix) {
-		return nil, fmt.Errorf("accountHashPrefix does not match, expected %s", prefix)
-	}
+func splitAccountURI(accountdigest string) (*dnsPersistHashedAccountURI, error) {
 	// calculate account hash format, as defined in draft-ietf-acme-dns-persist-03
-	temp := strings.Split(strings.TrimPrefix(accounturi, prefix), "/")
+	temp := strings.Split(accountdigest, "/")
 	if len(temp) != 2 {
-		return nil, fmt.Errorf("accounthash does not contain hash algorithm")
+		return nil, fmt.Errorf("accountdigest does not contain hash algorithm")
 	}
 
 	hashalgstring := temp[0] // hash alg: keep mind IANA have names in lowercase
@@ -698,7 +694,7 @@ func splitAccountURI(prefix string, accounturi string) (*dnsPersistHashedAccount
 	case "sha3-512":
 		hashalg = crypto.SHA3_512.New()
 	default:
-		return nil, fmt.Errorf("accountHash has unsupported hash algorithm %s", temp[0])
+		return nil, fmt.Errorf("accountdigest has unsupported hash algorithm %s", temp[0])
 	}
 	return &dnsPersistHashedAccountURI{
 		hashAlg: hashalg,
@@ -755,6 +751,7 @@ func (va VAImpl) validateDNSPersist01(task *vaTask) *core.ValidationRecord {
 
 	var syntaxErrs []string
 	var authorizationErrs []string
+	var incorrectResponseErrs []string
 	for _, record := range txtRecords {
 		receivedIssuer, paramsRaw := splitIssuerDomainName(record)
 		if !slices.Contains(allowedIssuers, receivedIssuer) {
@@ -769,20 +766,13 @@ func (va VAImpl) validateDNSPersist01(task *vaTask) *core.ValidationRecord {
 				"Error parsing DNS-PERSIST-01 challenge TXT record with issuer-domain-name %q: %s", receivedIssuer, err))
 			continue
 		}
-		if params.accountURI == "" {
+		if params.accountDigest == "" {
 			syntaxErrs = append(syntaxErrs, fmt.Sprintf(
-				"Error parsing DNS-PERSIST-01 challenge TXT record with issuer-domain-name %q: missing mandatory accountURI parameter", receivedIssuer))
+				"Error parsing DNS-PERSIST-01 challenge TXT record with issuer-domain-name %q: missing mandatory accountdigest parameter", receivedIssuer))
 			continue
 		}
 
-		if params.accountURI == task.AccountURL {
-			syntaxErrs = append(syntaxErrs, fmt.Sprintf(
-				"Error parsing DNS-PERSIST-01 challenge TXT record with issuer-domain-name %q: this record uses raw AcccountURI, Please use hashed format",
-				receivedIssuer))
-			continue
-		}
-
-		hashedAccURI, err := splitAccountURI(va.AccountHashPrefix, params.accountURI)
+		hashedAccURI, err := splitAccountURI(params.accountDigest)
 		if err != nil {
 			syntaxErrs = append(syntaxErrs, fmt.Sprintf(
 				"Error parsing DNS-PERSIST-01 challenge TXT record with issuer-domain-name %q: %s", receivedIssuer, err.Error()))
@@ -802,26 +792,26 @@ func (va VAImpl) validateDNSPersist01(task *vaTask) *core.ValidationRecord {
 		accountidentsurffix := append(key, []byte(task.AccountURL)...)
 
 		hashedAccURI.hashAlg.Reset()
-		globalAccHashIn := []byte{0x1, '*'} // global accounthash, see Section 4.1
+		globalAccHashIn := []byte{0x1, '*'} // global accountdigest, see Section 4.1
 		globalAccHashIn = append(globalAccHashIn, accountidentsurffix...)
 		hashedAccURI.hashAlg.Write(globalAccHashIn)
 		globalAccHashStr := base64.RawURLEncoding.EncodeToString(hashedAccURI.hashAlg.Sum(nil))
 
 		hashedAccURI.hashAlg.Reset()
-		perdomainAcchashIn := []byte{byte(len(validationTargetDomain))} // per domain accounthash value
+		perdomainAcchashIn := []byte{byte(len(validationTargetDomain))} // per domain accountdigest value
 		perdomainAcchashIn = append(perdomainAcchashIn, []byte(validationTargetDomain)...)
 		perdomainAcchashIn = append(perdomainAcchashIn, accountidentsurffix...)
 		hashedAccURI.hashAlg.Write(perdomainAcchashIn)
 		perdomainAcchashStr := base64.RawURLEncoding.EncodeToString(hashedAccURI.hashAlg.Sum(nil))
 
-		validAccountURIs := []string{perdomainAcchashStr, globalAccHashStr}
+		validAccountDigests := []string{perdomainAcchashStr, globalAccHashStr}
 
-		if !slices.Contains(validAccountURIs, hashedAccURI.value) {
+		if !slices.Contains(validAccountDigests, hashedAccURI.value) {
 			authorizationErrs = append(authorizationErrs, fmt.Sprintf(
 				// tell hash expected for debug
 				"Error parsing DNS-PERSIST-01 challenge TXT record with issuer-domain-name %q: "+
-					"accounthash mismatch: expected %s for validation target %s, %s for domain-correlation opt-out, got %q",
-				receivedIssuer, validAccountURIs[0], validationTargetDomain, validAccountURIs[1], hashedAccURI.value))
+					"accountdigest mismatch: expected %s for validation target %s, %s for domain-correlation opt-out, got %q",
+				receivedIssuer, validAccountDigests[0], validationTargetDomain, validAccountDigests[1], hashedAccURI.value))
 			continue
 		}
 		// Per the dns-persist-01 specification, if the policy tag is present
@@ -841,12 +831,16 @@ func (va VAImpl) validateDNSPersist01(task *vaTask) *core.ValidationRecord {
 		return result
 	}
 
+	if len(authorizationErrs) > 0 {
+		result.Error = acme.UnauthorizedProblem(strings.Join(authorizationErrs, "; "))
+		return result
+	}
 	if len(syntaxErrs) > 0 {
 		result.Error = acme.MalformedProblem(strings.Join(syntaxErrs, "; "))
 		return result
 	}
-	if len(authorizationErrs) > 0 {
-		result.Error = acme.UnauthorizedProblem(strings.Join(authorizationErrs, "; "))
+	if len(incorrectResponseErrs) > 0 {
+		result.Error = acme.IncorrectResponseProblem(strings.Join(authorizationErrs, "; "))
 		return result
 	}
 
