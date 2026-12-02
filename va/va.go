@@ -807,7 +807,7 @@ func (va VAImpl) validateDNSPersist01(task *vaTask) *core.ValidationRecord {
 		validAccountDigests := []string{perdomainAcchashStr, globalAccHashStr}
 
 		if !slices.Contains(validAccountDigests, hashedAccURI.value) {
-			authorizationErrs = append(authorizationErrs, fmt.Sprintf(
+			incorrectResponseErrs = append(incorrectResponseErrs, fmt.Sprintf(
 				// tell hash expected for debug
 				"Error parsing DNS-PERSIST-01 challenge TXT record with issuer-domain-name %q: "+
 					"accountdigest mismatch: expected %s for validation target %s, %s for domain-correlation opt-out, got %q",
@@ -817,13 +817,13 @@ func (va VAImpl) validateDNSPersist01(task *vaTask) *core.ValidationRecord {
 		// Per the dns-persist-01 specification, if the policy tag is present
 		// parameter's defined values MUST be treated as case-insensitive.
 		if needWildcardPolicy && strings.ToLower(params.policy) != "wildcard" {
-			authorizationErrs = append(authorizationErrs, fmt.Sprintf(
+			incorrectResponseErrs = append(incorrectResponseErrs, fmt.Sprintf(
 				"Error parsing DNS-PERSIST-01 challenge TXT record with issuer-domain-name %q: policy mismatch: required \"wildcard\", got %q",
 				receivedIssuer, params.policy))
 			continue
 		}
 		if params.persistUntil != nil && result.ValidatedAt.After(*params.persistUntil) {
-			authorizationErrs = append(authorizationErrs, fmt.Sprintf(
+			incorrectResponseErrs = append(incorrectResponseErrs, fmt.Sprintf(
 				"Error parsing DNS-PERSIST-01 challenge TXT record with issuer-domain-name %q, validation time %s is after persistUntil %s",
 				receivedIssuer, result.ValidatedAt.Format(time.RFC3339), params.persistUntil.Format(time.RFC3339)))
 			continue
@@ -840,7 +840,7 @@ func (va VAImpl) validateDNSPersist01(task *vaTask) *core.ValidationRecord {
 		return result
 	}
 	if len(incorrectResponseErrs) > 0 {
-		result.Error = acme.IncorrectResponseProblem(strings.Join(authorizationErrs, "; "))
+		result.Error = acme.IncorrectResponseProblem(strings.Join(incorrectResponseErrs, "; "))
 		return result
 	}
 
