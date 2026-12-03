@@ -959,8 +959,6 @@ func (wfe *WebFrontEndImpl) verifyJWS(
 		Host:   request.Host,
 		Path:   request.RequestURI,
 	}
-	// RFC 8555 Section 6.4: "If the two do not match, then the server MUST
-	// reject the request as unauthorized."
 	if expectedURL.String() != headerURL {
 		return nil, acme.UnauthorizedProblem(fmt.Sprintf(
 			"JWS header parameter 'url' incorrect. Expected %q, got %q",
@@ -2219,9 +2217,6 @@ func (wfe *WebFrontEndImpl) FinalizeOrder( //nolint:gocyclo,gocognit
 	// sort and deduplicate CSR SANs
 	csrDNSs := uniqueLowerNames(parsedCSR.DNSNames)
 	csrIPs := uniqueIPs(parsedCSR.IPAddresses)
-
-	// RFC 8555 Section 7.4: when the CSR and order identifiers differ, the
-	// problem document SHOULD use error code "badCSR".
 
 	// Check that the CSR has the same number of names as the initial order contained
 	if len(csrDNSs) != len(orderDNSs) {
