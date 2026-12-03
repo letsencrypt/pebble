@@ -959,8 +959,10 @@ func (wfe *WebFrontEndImpl) verifyJWS(
 		Host:   request.Host,
 		Path:   request.RequestURI,
 	}
+	// RFC 8555 Section 6.4: "If the two do not match, then the server MUST
+	// reject the request as unauthorized."
 	if expectedURL.String() != headerURL {
-		return nil, acme.MalformedProblem(fmt.Sprintf(
+		return nil, acme.UnauthorizedProblem(fmt.Sprintf(
 			"JWS header parameter 'url' incorrect. Expected %q, got %q",
 			expectedURL.String(), headerURL))
 	}
@@ -2218,14 +2220,17 @@ func (wfe *WebFrontEndImpl) FinalizeOrder( //nolint:gocyclo,gocognit
 	csrDNSs := uniqueLowerNames(parsedCSR.DNSNames)
 	csrIPs := uniqueIPs(parsedCSR.IPAddresses)
 
+	// RFC 8555 Section 7.4: when the CSR and order identifiers differ, the
+	// problem document SHOULD use error code "badCSR".
+
 	// Check that the CSR has the same number of names as the initial order contained
 	if len(csrDNSs) != len(orderDNSs) {
-		wfe.sendError(acme.UnauthorizedProblem(
+		wfe.sendError(acme.BadCSRProblem(
 			"Order includes different number of DNSnames identifiers than CSR specifies"), response)
 		return
 	}
 	if len(csrIPs) != len(orderIPs) {
-		wfe.sendError(acme.UnauthorizedProblem(
+		wfe.sendError(acme.BadCSRProblem(
 			"Order includes different number of IP address identifiers than CSR specifies"), response)
 		return
 	}
@@ -2233,14 +2238,14 @@ func (wfe *WebFrontEndImpl) FinalizeOrder( //nolint:gocyclo,gocognit
 	// Check that the CSR's names match the order names exactly
 	for i, name := range orderDNSs {
 		if name != csrDNSs[i] {
-			wfe.sendError(acme.UnauthorizedProblem(
+			wfe.sendError(acme.BadCSRProblem(
 				fmt.Sprintf("CSR is missing Order domain %q", name)), response)
 			return
 		}
 	}
 	for i, IP := range orderIPs {
 		if !csrIPs[i].Equal(IP) {
-			wfe.sendError(acme.UnauthorizedProblem(
+			wfe.sendError(acme.BadCSRProblem(
 				fmt.Sprintf("CSR is missing Order IP %q", IP)), response)
 			return
 		}
