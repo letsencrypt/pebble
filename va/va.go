@@ -2,6 +2,7 @@ package va
 
 import (
 	"context"
+	"crypto"
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
@@ -11,6 +12,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"log"
 	"math/rand"
@@ -560,10 +562,15 @@ func (va VAImpl) validateHTTP01(task *vaTask) *core.ValidationRecord {
 }
 
 type dnsPersistIssueValue struct {
-	issuerDomain string
-	accountURI   string
-	policy       string
-	persistUntil *time.Time
+	issuerDomain  string
+	accountDigest string
+	policy        string
+	persistUntil  *time.Time
+}
+
+type dnsPersistAccountDigest struct {
+	hashAlg hash.Hash
+	value   string
 }
 
 // trimWSP trims RFC 8659 whitespace characters (space and tab) from the
@@ -631,10 +638,12 @@ func parseDNSPersistIssueValues(issuerDomainName string, paramsRaw []string) (*d
 		// Note: according to RFC 8659 matching of tags is case insensitive.
 		switch canonicalTag {
 		case "accounturi":
+			return nil, fmt.Errorf("this CA does not accept raw accountURI for dns-persist-01")
+		case "accountdigest":
 			if value == "" {
-				return nil, fmt.Errorf("empty value provided for mandatory accounturi")
+				return nil, fmt.Errorf("empty value provided for mandatory accountdigest")
 			}
-			result.accountURI = value
+			result.accountDigest = value
 		case "policy":
 			// Per the dns-persist-01 specification, if the policy tag is
 			// present parameter's tag and defined values MUST be treated as
@@ -648,7 +657,7 @@ func parseDNSPersistIssueValues(issuerDomainName string, paramsRaw []string) (*d
 			result.policy = value
 		case "persistuntil":
 			persistUntilVal, err := strconv.ParseInt(value, 10, 64)
-			if err != nil {
+			if err != nil || persistUntilVal < 0 {
 				return nil, fmt.Errorf("malformed persistUntil timestamp %q", value)
 			}
 			persistUntil := time.Unix(persistUntilVal, 0).UTC()
@@ -658,11 +667,70 @@ func parseDNSPersistIssueValues(issuerDomainName string, paramsRaw []string) (*d
 	return result, nil
 }
 
+// splitAccountDigest accepts hashprefix and accounturi in TXT record,
+// split and parse it into hash algorithm and actual hash
+func splitAccountDigest(accountdigest string) (*dnsPersistAccountDigest, error) {
+	// calculate account hash format, as defined in draft-ietf-acme-dns-persist-03
+	temp := strings.Split(accountdigest, "/")
+	if len(temp) != 2 {
+		return nil, fmt.Errorf("accountdigest does not contain hash algorithm")
+	}
+
+	hashalgstring := temp[0] // hash alg: keep mind IANA have names in lowercase
+	observedhash := temp[1]
+
+	var hashalg hash.Hash
+	switch hashalgstring { // use a bunch of allowed hash algs
+	case "sha-256":
+		hashalg = crypto.SHA256.New()
+	case "sha-384":
+		hashalg = crypto.SHA384.New()
+	case "sha-512":
+		hashalg = crypto.SHA512.New()
+	case "sha3-256":
+		hashalg = crypto.SHA3_256.New()
+	case "sha3-384":
+		hashalg = crypto.SHA3_384.New()
+	case "sha3-512":
+		hashalg = crypto.SHA3_512.New()
+	default:
+		return nil, fmt.Errorf("accountdigest has unsupported hash algorithm %s", temp[0])
+	}
+	return &dnsPersistAccountDigest{
+		hashAlg: hashalg,
+		value:   observedhash,
+	}, nil
+}
+
 func (va VAImpl) validateDNSPersist01(task *vaTask) *core.ValidationRecord {
+	needWildcardPolicy := task.Wildcard
+	validationTargetDomain := task.Identifier.Value
 	challengeSubdomain := fmt.Sprintf("%s.%s", "_validation-persist", task.Identifier.Value)
 	result := &core.ValidationRecord{
 		URL:         challengeSubdomain,
 		ValidatedAt: time.Now(),
+	}
+
+	// if AncestorDomain is included, make that resulting TXT records need wildcard policy
+	if task.Challenge.AncestorDomain != "" {
+		challengeSubdomain = fmt.Sprintf("%s.%s", "_validation-persist", task.Challenge.AncestorDomain)
+		validationTargetDomain = task.Challenge.AncestorDomain
+		result.URL = challengeSubdomain
+		needWildcardPolicy = true
+
+		// validate domain is in right form, wfe already checked those but shouldn't trust it
+		if !strings.HasSuffix(task.Identifier.Value, ("." + task.Challenge.AncestorDomain)) {
+			result.Error = acme.MalformedProblem(
+				fmt.Sprintf("requested AncestorDomain %s is not subdomain of requested ident %s",
+					task.Challenge.AncestorDomain, task.Identifier.Value))
+			return result
+		}
+		if !strings.Contains(task.Challenge.AncestorDomain, ".") {
+			result.Error = acme.MalformedProblem(
+				fmt.Sprintf("requested AncestorDomain %s is a TLD, rejected",
+					task.Challenge.AncestorDomain))
+			return result
+		}
 	}
 
 	txtRecords, err := va.getTXTEntry(challengeSubdomain)
@@ -683,6 +751,7 @@ func (va VAImpl) validateDNSPersist01(task *vaTask) *core.ValidationRecord {
 
 	var syntaxErrs []string
 	var authorizationErrs []string
+	var incorrectResponseErrs []string
 	for _, record := range txtRecords {
 		receivedIssuer, paramsRaw := splitIssuerDomainName(record)
 		if !slices.Contains(allowedIssuers, receivedIssuer) {
@@ -697,27 +766,64 @@ func (va VAImpl) validateDNSPersist01(task *vaTask) *core.ValidationRecord {
 				"Error parsing DNS-PERSIST-01 challenge TXT record with issuer-domain-name %q: %s", receivedIssuer, err))
 			continue
 		}
-		if params.accountURI == "" {
+		if params.accountDigest == "" {
 			syntaxErrs = append(syntaxErrs, fmt.Sprintf(
-				"Error parsing DNS-PERSIST-01 challenge TXT record with issuer-domain-name %q: missing mandatory accountURI parameter", receivedIssuer))
+				"Error parsing DNS-PERSIST-01 challenge TXT record with issuer-domain-name %q: missing mandatory accountdigest parameter", receivedIssuer))
 			continue
 		}
-		if params.accountURI != task.AccountURL {
-			authorizationErrs = append(authorizationErrs, fmt.Sprintf(
-				"Error parsing DNS-PERSIST-01 challenge TXT record with issuer-domain-name %q: accounturi mismatch: expected %q, got %q",
-				receivedIssuer, task.AccountURL, params.accountURI))
+
+		hashedAccURI, err := splitAccountDigest(params.accountDigest)
+		if err != nil {
+			syntaxErrs = append(syntaxErrs, fmt.Sprintf(
+				"Error parsing DNS-PERSIST-01 challenge TXT record with issuer-domain-name %q: %s", receivedIssuer, err.Error()))
+			continue
+		}
+
+		// building account hash
+		thumbprint, err := task.Account.Key.Thumbprint(crypto.SHA256)
+		if err != nil {
+			// Shouldn't fail for valid account, but if it failed we can't succeed this challgne at large
+			result.Error = acme.InternalErrorProblem(fmt.Sprintf(
+				"Error building thumbprint for account %s: %s", task.AccountURL, err.Error()))
+			return result
+		}
+
+		key := []byte(base64.RawURLEncoding.EncodeToString(thumbprint))
+		accountIdentSuffix := append(key, []byte(task.AccountURL)...)
+
+		hashedAccURI.hashAlg.Reset()
+		globalAccHashIn := []byte{0x1, '*'} // global accountdigest, see Section 4.1
+		globalAccHashIn = append(globalAccHashIn, accountIdentSuffix...)
+		hashedAccURI.hashAlg.Write(globalAccHashIn)
+		globalAccHashStr := base64.RawURLEncoding.EncodeToString(hashedAccURI.hashAlg.Sum(nil))
+
+		hashedAccURI.hashAlg.Reset()
+		perdomainAcchashIn := []byte{byte(len(validationTargetDomain))} // per domain accountdigest value
+		perdomainAcchashIn = append(perdomainAcchashIn, []byte(validationTargetDomain)...)
+		perdomainAcchashIn = append(perdomainAcchashIn, accountIdentSuffix...)
+		hashedAccURI.hashAlg.Write(perdomainAcchashIn)
+		perdomainAcchashStr := base64.RawURLEncoding.EncodeToString(hashedAccURI.hashAlg.Sum(nil))
+
+		validAccountDigests := []string{perdomainAcchashStr, globalAccHashStr}
+
+		if !slices.Contains(validAccountDigests, hashedAccURI.value) {
+			incorrectResponseErrs = append(incorrectResponseErrs, fmt.Sprintf(
+				// tell hash expected for debug
+				"Error parsing DNS-PERSIST-01 challenge TXT record with issuer-domain-name %q: "+
+					"accountdigest mismatch: expected %s for validation target %s, %s for domain-correlation opt-out, got %q",
+				receivedIssuer, validAccountDigests[0], validationTargetDomain, validAccountDigests[1], hashedAccURI.value))
 			continue
 		}
 		// Per the dns-persist-01 specification, if the policy tag is present
 		// parameter's defined values MUST be treated as case-insensitive.
-		if task.Wildcard && strings.ToLower(params.policy) != "wildcard" {
-			authorizationErrs = append(authorizationErrs, fmt.Sprintf(
-				"Error parsing DNS-PERSIST-01 challenge TXT record with issuer-domain-name %q: policy mismatch: expected \"wildcard\", got %q",
+		if needWildcardPolicy && strings.ToLower(params.policy) != "wildcard" {
+			incorrectResponseErrs = append(incorrectResponseErrs, fmt.Sprintf(
+				"Error parsing DNS-PERSIST-01 challenge TXT record with issuer-domain-name %q: policy mismatch: required \"wildcard\", got %q",
 				receivedIssuer, params.policy))
 			continue
 		}
 		if params.persistUntil != nil && result.ValidatedAt.After(*params.persistUntil) {
-			authorizationErrs = append(authorizationErrs, fmt.Sprintf(
+			incorrectResponseErrs = append(incorrectResponseErrs, fmt.Sprintf(
 				"Error parsing DNS-PERSIST-01 challenge TXT record with issuer-domain-name %q, validation time %s is after persistUntil %s",
 				receivedIssuer, result.ValidatedAt.Format(time.RFC3339), params.persistUntil.Format(time.RFC3339)))
 			continue
@@ -725,12 +831,16 @@ func (va VAImpl) validateDNSPersist01(task *vaTask) *core.ValidationRecord {
 		return result
 	}
 
+	if len(authorizationErrs) > 0 {
+		result.Error = acme.UnauthorizedProblem(strings.Join(authorizationErrs, "; "))
+		return result
+	}
 	if len(syntaxErrs) > 0 {
 		result.Error = acme.MalformedProblem(strings.Join(syntaxErrs, "; "))
 		return result
 	}
-	if len(authorizationErrs) > 0 {
-		result.Error = acme.UnauthorizedProblem(strings.Join(authorizationErrs, "; "))
+	if len(incorrectResponseErrs) > 0 {
+		result.Error = acme.IncorrectResponseProblem(strings.Join(incorrectResponseErrs, "; "))
 		return result
 	}
 

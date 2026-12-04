@@ -1,6 +1,7 @@
 package va
 
 import (
+	"encoding/json"
 	"log"
 	"net"
 	"os"
@@ -8,6 +9,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/go-jose/go-jose/v4"
 	"github.com/miekg/dns"
 
 	"github.com/letsencrypt/pebble/v2/acme"
@@ -63,226 +65,297 @@ func TestValidateDNSPersist01(t *testing.T) {
 		domain     = "example.com"
 		txtName    = "_validation-persist.example.com"
 		accountURL = "https://ca.example/acct/123"
+		hashalg    = "sha-256"
+		jwkJSON    = `{
+			"kty": "RSA",
+			"n": "0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFbWhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9c7d0zgdAZHzu6qMQvRL5hajrn1n91CbOpbISD08qNLyrdkt-bFTWhAI4vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw",
+			"e": "AQAB",
+			"alg": "RS256",
+			"kid": "2011-04-29"
+			}` // example jwk to get thumbprint
+		perDomainHash = "sha-256/5SQm7n6tPh2-PlLbCKGnViTXX5z19SCN4cPGQHSk-kw"
+		globalaccHash = "sha-256/NpDnSwUthQK8zCgFdefYxAdAVPnygMLbs9US6oO-5ug"
+		validdigest   = "authority.example; accountdigest=sha-256/5SQm7n6tPh2-PlLbCKGnViTXX5z19SCN4cPGQHSk-kw"
+
+		// errer type helper
+		errNS                = "urn:ietf:params:acme:error:"
+		malformedErr         = errNS + "malformed"
+		incorrectResponseErr = errNS + "incorrectResponse"
+		unauthorizedErr      = errNS + "unauthorized"
 	)
+	challIssuerNames := []string{"authority.example"}
 
 	testCases := []struct {
 		name               string
 		challIssuerNames   []string
+		targetdomain       string
 		challTXTRecords    []string
 		challWildcard      bool
+		challAncestor      string
+		AncestorTXTRecords []string
 		expectErr          bool
-		expectHTTPStatus   int
+		expectErrType      string
 		expectDetailSubstr string
 	}{
 		// Success test cases:
 		{
-			name:             "matching malformed and matching valid record succeeds",
-			challIssuerNames: []string{"authority.example"},
+			name: "using per domain accountdigest succeeds",
 			challTXTRecords: []string{
-				"authority.example;accounturi=https://ca.example/acct/123;accounturi=https://ca.example/acct/456",
-				"authority.example;accounturi=https://ca.example/acct/123",
+				"authority.example;accountdigest=sha-256/5SQm7n6tPh2-PlLbCKGnViTXX5z19SCN4cPGQHSk-kw",
 			},
 		},
 		{
-			name:             "matching unauthorized and matching valid record succeeds",
-			challIssuerNames: []string{"authority.example"},
+			name: "opt out of the domain-correlation mitigation, set domain as '*', should succeed",
 			challTXTRecords: []string{
-				"authority.example;accounturi=https://ca.example/acct/999",
-				"authority.example;accounturi=https://ca.example/acct/123",
+				"authority.example;accountdigest=sha-256/NpDnSwUthQK8zCgFdefYxAdAVPnygMLbs9US6oO-5ug",
 			},
 		},
 		{
-			name:             "unknown tag with empty value succeeds",
-			challIssuerNames: []string{"authority.example"},
+			name: "using sha3-256 for accountdigest, but key thumbprint still need to be sha-256",
 			challTXTRecords: []string{
-				"authority.example;accounturi=https://ca.example/acct/123;foo=",
+				"authority.example;accountdigest=sha3-256/sDsI2tmNNk0xwo0LLJbtVc0U4FIgVkPHAflH9BWn7Sw",
 			},
 		},
 		{
-			name:             "unknown tags are ignored",
-			challIssuerNames: []string{"authority.example"},
+			name: "matching malformed and matching valid record succeeds",
 			challTXTRecords: []string{
-				"authority.example;accounturi=https://ca.example/acct/123;bad tag=value;\nweird=\\x01337",
+				"authority.example;accountdigest=sha-256/5SQm7n6tPh2-PlLbCKGnViTXX5z19SCN4cPGQHSk-kw;accountdigset=https://ca.example/acct/456",
+				"authority.example;accountdigest=sha-256/5SQm7n6tPh2-PlLbCKGnViTXX5z19SCN4cPGQHSk-kw",
 			},
 		},
 		{
-			name:             "all known fields with heavy whitespace succeeds",
-			challIssuerNames: []string{"authority.example"},
+			name: "matching unauthorized and matching valid record succeeds",
 			challTXTRecords: []string{
-				"   authority.example   ;   accounturi   =   https://ca.example/acct/123   ;   policy   =   wildcard   ;   persistUntil   =   4102444800   ",
+				"authority.example;accountdigest=sha-256/zzxg1q8weolUW0MY9l2vPgqRC9-DzN-2MZvUM2LYiH0",
+				"authority.example;accountdigest=sha-256/NpDnSwUthQK8zCgFdefYxAdAVPnygMLbs9US6oO-5ug",
 			},
 		},
 		{
-			name:             "wildcard accepts case-insensitive policy value",
-			challIssuerNames: []string{"authority.example"},
-			challTXTRecords:  []string{"authority.example;accounturi=https://ca.example/acct/123;policy=wIlDcArD"},
-			challWildcard:    true,
+			name: "unknown tag with empty value succeeds",
+			challTXTRecords: []string{
+				"authority.example;accountdigest=sha-256/NpDnSwUthQK8zCgFdefYxAdAVPnygMLbs9US6oO-5ug;foo=",
+			},
 		},
 		{
-			name:             "wildcard accepts case-insensitive policy tag",
-			challIssuerNames: []string{"authority.example"},
-			challTXTRecords:  []string{"authority.example;accounturi=https://ca.example/acct/123;pOlIcY=wildcard"},
-			challWildcard:    true,
+			name: "unknown tags are ignored",
+			challTXTRecords: []string{
+				"authority.example;accountdigest=sha-256/NpDnSwUthQK8zCgFdefYxAdAVPnygMLbs9US6oO-5ug;bad tag=value;\nweird=\\x01337",
+			},
+		},
+		{
+			name: "all known fields with heavy whitespace succeeds",
+			challTXTRecords: []string{
+				"   authority.example   ;   accountdigest        =      sha-256/NpDnSwUthQK8zCgFdefYxAdAVPnygMLbs9US6oO-5ug   ;   policy   =   wildcard   ;   persistUntil   =   4102444800   ",
+			},
+		},
+		{
+			name:            "wildcard accepts case-insensitive policy value",
+			challTXTRecords: []string{"authority.example;accountdigest=sha-256/5SQm7n6tPh2-PlLbCKGnViTXX5z19SCN4cPGQHSk-kw;policy=wIlDcArD"},
+			challWildcard:   true,
+		},
+		{
+			name:            "wildcard accepts case-insensitive policy tag",
+			challTXTRecords: []string{"authority.example;accountdigest=sha-256/5SQm7n6tPh2-PlLbCKGnViTXX5z19SCN4cPGQHSk-kw;pOlIcY=wildcard"},
+			challWildcard:   true,
+		},
+		{
+			name:         "using ancesterdomain, should check at ancester for validation",
+			targetdomain: "test.example.com",
+			challTXTRecords: []string{
+				"authority.example;accountdigest=sha-256/5SQm7n6tPh2-PlLbCKGnViTXX5z19SCN4cPGQHSk-kw; policy=wildcard",
+			},
 		},
 		// Failure test cases:
 		{
 			name:               "only matching malformed record returns malformed",
-			challIssuerNames:   []string{"authority.example"},
-			challTXTRecords:    []string{"authority.example;accounturi=https://ca.example/acct/123;accounturi=https://ca.example/acct/456"},
+			challTXTRecords:    []string{"authority.example;  accountdigest=md5/aVZHvTGjZszzz8zpg2P1Fg;  accountdigest=sha-256/5SQm7n6tPh2-PlLbCKGnViTXX5z19SCN4cPGQHSk-kw"},
 			expectErr:          true,
-			expectHTTPStatus:   400,
+			expectErrType:      malformedErr,
 			expectDetailSubstr: `duplicate parameter`,
 		},
 		{
-			name:               "no txt records found returns unauthorized",
-			challIssuerNames:   []string{"authority.example"},
+			name:               "no txt records found returns incorrectResponse",
 			challTXTRecords:    []string{},
 			expectErr:          true,
-			expectHTTPStatus:   403,
+			expectErrType:      unauthorizedErr,
 			expectDetailSubstr: `No TXT records found for DNS-PERSIST-01 challenge`,
 		},
 		{
-			name:               "only matching unauthorized record returns unauthorized",
-			challIssuerNames:   []string{"authority.example"},
-			challTXTRecords:    []string{"authority.example;accounturi=https://ca.example/acct/999"},
+			name:               "only matching unauthorized record returns incorrectResponse",
+			challTXTRecords:    []string{"authority.example;accountdigest=sha-256/0000000000000000000000000000000000000000000"},
 			expectErr:          true,
-			expectHTTPStatus:   403,
-			expectDetailSubstr: `accounturi mismatch`,
+			expectErrType:      incorrectResponseErr,
+			expectDetailSubstr: `accountdigest mismatch`,
+		},
+		{
+			name:               "using unsupported hash algorithm is malformed",
+			challTXTRecords:    []string{"authority.example;accountdigest=someotherhash/0000000000000000"},
+			expectErr:          true,
+			expectErrType:      malformedErr,
+			expectDetailSubstr: `unsupported hash`,
+		},
+		{
+			name:               "raw accounturi parameter is malformed",
+			challTXTRecords:    []string{"authority.example;accountdigest=sha-256/5SQm7n6tPh2-PlLbCKGnViTXX5z19SCN4cPGQHSk-kw;accounturi=https://ca.example/acct/456"},
+			expectErr:          true,
+			expectErrType:      malformedErr,
+			expectDetailSubstr: `raw accountURI`,
 		},
 		{
 			name:               "non-matching malformed record is ignored",
-			challIssuerNames:   []string{"authority.example"},
-			challTXTRecords:    []string{"other.example;accounturi=https://ca.example/acct/123;accounturi=https://ca.example/acct/456"},
+			challTXTRecords:    []string{"other.example;accountdigest=sha-256/5SQm7n6tPh2-PlLbCKGnViTXX5z19SCN4cPGQHSk-kw;accounturi=https://ca.example/acct/456"},
 			expectErr:          true,
-			expectHTTPStatus:   403,
+			expectErrType:      unauthorizedErr,
 			expectDetailSubstr: `No valid TXT record found`,
 		},
 		{
 			name:               "non-matching issuer-domain-name record is ignored",
-			challIssuerNames:   []string{"authority.example"},
-			challTXTRecords:    []string{"other.example;accounturi=https://ca.example/acct/123"},
+			challTXTRecords:    []string{"other.example;accountdigest=sha-256/5SQm7n6tPh2-PlLbCKGnViTXX5z19SCN4cPGQHSk-kw"},
 			expectErr:          true,
-			expectHTTPStatus:   403,
+			expectErrType:      unauthorizedErr,
 			expectDetailSubstr: `No valid TXT record found`,
 		},
 		{
 			name:               "missing equals is malformed",
-			challIssuerNames:   []string{"authority.example"},
-			challTXTRecords:    []string{"authority.example;accounturi=https://ca.example/acct/123;invalidparam"},
+			challTXTRecords:    []string{"authority.example;accountdigest=sha-256/5SQm7n6tPh2-PlLbCKGnViTXX5z19SCN4cPGQHSk-kw;invalidparam"},
 			expectErr:          true,
-			expectHTTPStatus:   400,
+			expectErrType:      malformedErr,
 			expectDetailSubstr: `malformed parameter "invalidparam" should be tag=value pair`,
 		},
 		{
 			name:               "empty tag is malformed",
-			challIssuerNames:   []string{"authority.example"},
-			challTXTRecords:    []string{"authority.example;accounturi=https://ca.example/acct/123;=abc"},
+			challTXTRecords:    []string{"authority.example;accountdigest=sha-256/5SQm7n6tPh2-PlLbCKGnViTXX5z19SCN4cPGQHSk-kw;=abc"},
 			expectErr:          true,
-			expectHTTPStatus:   400,
+			expectErrType:      malformedErr,
 			expectDetailSubstr: `malformed parameter "=abc", empty tag`,
 		},
 		{
-			name:               "empty accounturi value is malformed",
-			challIssuerNames:   []string{"authority.example"},
-			challTXTRecords:    []string{"authority.example;accounturi="},
+			name:               "empty accountdigest value is malformed",
+			challTXTRecords:    []string{"authority.example;accountdigest="},
 			expectErr:          true,
-			expectHTTPStatus:   400,
-			expectDetailSubstr: `empty value provided for mandatory accounturi`,
+			expectErrType:      malformedErr,
+			expectDetailSubstr: `empty value provided for mandatory accountdigest`,
 		},
 		{
 			name:               "invalid value character is malformed",
-			challIssuerNames:   []string{"authority.example"},
-			challTXTRecords:    []string{"authority.example;accounturi=https://ca.example/acct/123;policy=wild card"},
+			challTXTRecords:    []string{"authority.example;accountdigest=sha-256/5SQm7n6tPh2-PlLbCKGnViTXX5z19SCN4cPGQHSk-kw;policy=wild card"},
 			expectErr:          true,
-			expectHTTPStatus:   400,
+			expectErrType:      malformedErr,
 			expectDetailSubstr: `malformed value "wild card" for tag "policy"`,
 		},
 		{
 			name:               "persistUntil non unix timestamp is malformed",
-			challIssuerNames:   []string{"authority.example"},
-			challTXTRecords:    []string{"authority.example;accounturi=https://ca.example/acct/123;persistUntil=not-a-unix-timestamp"},
+			challTXTRecords:    []string{"authority.example;accountdigest=sha-256/5SQm7n6tPh2-PlLbCKGnViTXX5z19SCN4cPGQHSk-kw;persistUntil=not-a-unix-timestamp"},
 			expectErr:          true,
-			expectHTTPStatus:   400,
+			expectErrType:      malformedErr,
 			expectDetailSubstr: `malformed persistUntil timestamp "not-a-unix-timestamp"`,
 		},
 		{
 			name:               "duplicate unknown parameter is malformed",
-			challIssuerNames:   []string{"authority.example"},
-			challTXTRecords:    []string{"authority.example;accounturi=https://ca.example/acct/123;foo=bar;foo=baz"},
+			challTXTRecords:    []string{"authority.example;accountdigest=sha-256/5SQm7n6tPh2-PlLbCKGnViTXX5z19SCN4cPGQHSk-kw;foo=bar;foo=baz"},
 			expectErr:          true,
-			expectHTTPStatus:   400,
+			expectErrType:      malformedErr,
 			expectDetailSubstr: `duplicate parameter "foo"`,
 		},
 		{
 			name:               "duplicate parameter is case-insensitive",
-			challIssuerNames:   []string{"authority.example"},
-			challTXTRecords:    []string{"authority.example;ACCOUNTURI=https://ca.example/acct/123;accounturi=https://ca.example/acct/456"},
+			challTXTRecords:    []string{"authority.example;accountdigest=sha-256/5SQm7n6tPh2-PlLbCKGnViTXX5z19SCN4cPGQHSk-kw; foo=a; Foo=B"},
 			expectErr:          true,
-			expectHTTPStatus:   400,
-			expectDetailSubstr: `duplicate parameter "accounturi"`,
+			expectErrType:      malformedErr,
+			expectDetailSubstr: `duplicate parameter "Foo"`,
 		},
 		{
 			name:               "missing issuer-domain-name record is ignored",
-			challIssuerNames:   []string{"authority.example"},
-			challTXTRecords:    []string{";accounturi=https://ca.example/acct/123"},
+			challTXTRecords:    []string{";accountdigest=sha-256/5SQm7n6tPh2-PlLbCKGnViTXX5z19SCN4cPGQHSk-kw"},
 			expectErr:          true,
-			expectHTTPStatus:   403,
+			expectErrType:      unauthorizedErr,
 			expectDetailSubstr: `No valid TXT record found`,
 		},
 		{
-			name:               "wildcard policy mismatch returns unauthorized",
-			challIssuerNames:   []string{"authority.example"},
-			challTXTRecords:    []string{"authority.example;accounturi=https://ca.example/acct/123;policy=notwildcard"},
+			name:               "wildcard policy mismatch returns incorrectResponse",
+			challTXTRecords:    []string{"authority.example;accountdigest=sha-256/5SQm7n6tPh2-PlLbCKGnViTXX5z19SCN4cPGQHSk-kw;policy=notwildcard"},
 			challWildcard:      true,
 			expectErr:          true,
-			expectHTTPStatus:   403,
-			expectDetailSubstr: `policy mismatch: expected "wildcard", got`,
+			expectErrType:      incorrectResponseErr,
+			expectDetailSubstr: `policy mismatch: required "wildcard", got`,
 		},
 		{
-			name:               "matching record missing accounturi returns malformed",
-			challIssuerNames:   []string{"authority.example"},
+			name:               "matching record missing accountdigest returns malformed",
 			challTXTRecords:    []string{"authority.example;policy=wildcard"},
 			expectErr:          true,
-			expectHTTPStatus:   400,
-			expectDetailSubstr: `missing mandatory accountURI parameter`,
+			expectErrType:      malformedErr,
+			expectDetailSubstr: `missing mandatory accountdigest parameter`,
 		},
 		{
 			name:               "empty persistUntil returns malformed",
-			challIssuerNames:   []string{"authority.example"},
-			challTXTRecords:    []string{"authority.example;accounturi=https://ca.example/acct/123;persistUntil="},
+			challTXTRecords:    []string{"authority.example;accountdigest=sha-256/5SQm7n6tPh2-PlLbCKGnViTXX5z19SCN4cPGQHSk-kw;persistUntil="},
 			expectErr:          true,
-			expectHTTPStatus:   400,
+			expectErrType:      malformedErr,
 			expectDetailSubstr: `malformed persistUntil timestamp`,
 		},
 		{
 			name:               "trailing semicolon in matching record returns malformed",
-			challIssuerNames:   []string{"authority.example"},
-			challTXTRecords:    []string{"authority.example;accounturi=https://ca.example/acct/123;"},
+			challTXTRecords:    []string{"authority.example;accountdigest=sha-256/5SQm7n6tPh2-PlLbCKGnViTXX5z19SCN4cPGQHSk-kw;"},
 			expectErr:          true,
-			expectHTTPStatus:   400,
+			expectErrType:      malformedErr,
 			expectDetailSubstr: `empty parameter or trailing semicolon provided`,
 		},
 		{
-			name:               "expired persistUntil returns unauthorized",
-			challIssuerNames:   []string{"authority.example"},
-			challTXTRecords:    []string{"authority.example;accounturi=https://ca.example/acct/123;persistUntil=1"},
+			name:               "expired persistUntil returns incurrectresponse",
+			challTXTRecords:    []string{"authority.example;accountdigest=sha-256/5SQm7n6tPh2-PlLbCKGnViTXX5z19SCN4cPGQHSk-kw;persistUntil=1"},
 			expectErr:          true,
-			expectHTTPStatus:   403,
+			expectErrType:      incorrectResponseErr,
 			expectDetailSubstr: `validation time`,
 		},
 		{
-			name:               "negative persistUntil returns unauthorized",
-			challIssuerNames:   []string{"authority.example"},
-			challTXTRecords:    []string{"authority.example;accounturi=https://ca.example/acct/123;persistUntil=-1"},
+			name:               "negative persistUntil returns malformed",
+			challTXTRecords:    []string{"authority.example;accountdigest=sha-256/5SQm7n6tPh2-PlLbCKGnViTXX5z19SCN4cPGQHSk-kw;persistUntil=-1"},
 			expectErr:          true,
-			expectHTTPStatus:   403,
-			expectDetailSubstr: `validation time`,
+			expectErrType:      malformedErr,
+			expectDetailSubstr: `malformed persistUntil`,
+		},
+		{
+			name:         "if ancesterDomain was used hash but using leaf domain for accounthash",
+			targetdomain: "foo.example.com",
+			challTXTRecords: []string{
+				"authority.example;accountdigest=sha-256/qZCXuUCEYvBBpHpYkXXqyfqmyXL5ELhsitU4BAj0hyk; policy=wildcard",
+			},
+			expectErr:          true,
+			expectErrType:      incorrectResponseErr,
+			expectDetailSubstr: "accountdigest mismatch",
+		},
+		{
+			name:         "user trying to use non-parent for ancesterDomain",
+			targetdomain: "realexample.com", // exmaple.com is prefix but not real parent domain
+			challTXTRecords: []string{
+				"authority.example;accountdigest=sha-256/5SQm7n6tPh2-PlLbCKGnViTXX5z19SCN4cPGQHSk-kw; policy=wildcard",
+			},
+			expectErr:          true,
+			expectErrType:      malformedErr,
+			expectDetailSubstr: "not subdomain of",
+		},
+		{
+			name:          "wildcard policy required using ancesterdomain even if auth itself isn't wildcard",
+			targetdomain:  "test.example.com",
+			challWildcard: false,
+			challTXTRecords: []string{
+				"authority.example;accountdigest=sha-256/5SQm7n6tPh2-PlLbCKGnViTXX5z19SCN4cPGQHSk-kw",
+			},
+			expectErr:          true,
+			expectErrType:      incorrectResponseErr,
+			expectDetailSubstr: "wildcard",
 		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+			targetdomain := domain
+			ancestor := ""
+			if tc.targetdomain != "" {
+				targetdomain = tc.targetdomain
+				ancestor = domain
+			}
 
 			addr, shutdown := startMockTXTDNSServer(t, map[string][]string{
 				txtName: tc.challTXTRecords,
@@ -297,16 +370,25 @@ func TestValidateDNSPersist01(t *testing.T) {
 			task := &vaTask{
 				Identifier: acme.Identifier{
 					Type:  acme.IdentifierDNS,
-					Value: domain,
+					Value: targetdomain,
 				},
 				Challenge: &core.Challenge{
 					Challenge: acme.Challenge{
 						Type:              acme.ChallengeDNSPersist01,
-						IssuerDomainNames: tc.challIssuerNames,
+						IssuerDomainNames: challIssuerNames,
 					},
+					AncestorDomain: ancestor,
 				},
 				AccountURL: accountURL,
-				Wildcard:   tc.challWildcard,
+				Account: &core.Account{
+					Key: &jose.JSONWebKey{},
+				},
+				Wildcard: tc.challWildcard,
+			}
+
+			err := json.Unmarshal([]byte(jwkJSON), task.Account.Key)
+			if err != nil {
+				t.Fatalf("failed to fill jwk %v", err)
 			}
 
 			result := va.validateDNSPersist01(task)
@@ -320,8 +402,8 @@ func TestValidateDNSPersist01(t *testing.T) {
 			if result.Error == nil {
 				t.Fatalf("expected error, got success")
 			}
-			if result.Error.HTTPStatus != tc.expectHTTPStatus {
-				t.Fatalf("unexpected HTTP status: got %d, want %d", result.Error.HTTPStatus, tc.expectHTTPStatus)
+			if tc.expectErrType != "" && result.Error.Type != tc.expectErrType {
+				t.Fatalf("unexpected ACME error type: got %s, want %s", result.Error.Type, tc.expectErrType)
 			}
 			if !strings.Contains(result.Error.Detail, tc.expectDetailSubstr) {
 				t.Fatalf("unexpected error detail: got %q, want substring %q", result.Error.Detail, tc.expectDetailSubstr)
