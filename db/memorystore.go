@@ -184,7 +184,7 @@ func (m *MemoryStore) ChangeAccountKey(acct *core.Account, newKey *jose.JSONWebK
 	}
 
 	if otherAccount, present := m.accountsByKeyID[newKeyID]; present {
-		return ExistingAccountError{otherAccount}
+		return &ExistingAccountError{otherAccount}
 	}
 
 	delete(m.accountsByKeyID, oldKeyID)
