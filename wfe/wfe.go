@@ -1563,7 +1563,7 @@ func (wfe *WebFrontEndImpl) makeAuthorizations(order *core.Order, request *http.
 		// If there is an existing valid authz for this identifier, we can reuse it
 		authz := wfe.db.FindValidAuthorization(order.AccountID, ident)
 		// Otherwise create a new pending authz (and randomly not)
-		if authz == nil || rand.Intn(100) > wfe.authzReusePercent {
+		if authz == nil || rand.Intn(100) >= wfe.authzReusePercent {
 			authz = &core.Authorization{
 				ID:          newToken(),
 				ExpiresDate: expires,

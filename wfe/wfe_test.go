@@ -10,8 +10,11 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/letsencrypt/pebble/v2/acme"
+	"github.com/letsencrypt/pebble/v2/core"
+	"github.com/letsencrypt/pebble/v2/db"
 )
 
 func TestNewAccountRejectsUnsupportedSignatureAlgorithm(t *testing.T) {
@@ -46,5 +49,62 @@ func TestNewAccountRejectsUnsupportedSignatureAlgorithm(t *testing.T) {
 	}
 	if !reflect.DeepEqual(problem.Algorithms, wantAlgorithms) {
 		t.Errorf("algorithms = %q, want %q", problem.Algorithms, wantAlgorithms)
+	}
+}
+
+func TestMakeAuthorizationsReusePercent(t *testing.T) {
+	t.Parallel()
+
+	ident := acme.Identifier{Type: acme.IdentifierDNS, Value: "example.com"}
+
+	tests := []struct {
+		name       string
+		percent    int
+		wantReused bool
+	}{
+		{name: "0 percent never reuses", percent: 0, wantReused: false},
+		{name: "100 percent always reuses", percent: 100, wantReused: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			store := db.NewMemoryStore()
+			wfe := &WebFrontEndImpl{
+				log:               log.New(io.Discard, "", 0),
+				db:                store,
+				authzReusePercent: tc.percent,
+			}
+			valid := &core.Authorization{
+				ID:          "valid-authz",
+				ExpiresDate: time.Now().Add(time.Hour),
+				Order:       &core.Order{AccountID: "acct"},
+				Authorization: acme.Authorization{
+					Status:     acme.StatusValid,
+					Identifier: ident,
+				},
+			}
+			if _, err := store.AddAuthorization(valid); err != nil {
+				t.Fatalf("adding valid authorization: %v", err)
+			}
+			req := httptest.NewRequest(http.MethodPost, newOrderPath, nil)
+
+			// Before the fix, a configured 0 reused the valid authorization on
+			// about 1 in 100 orders, so 2000 orders make a false pass unlikely.
+			for i := range 2000 {
+				order := &core.Order{
+					AccountID: "acct",
+					Order:     acme.Order{Identifiers: []acme.Identifier{ident}},
+				}
+				if err := wfe.makeAuthorizations(order, req); err != nil {
+					t.Fatalf("makeAuthorizations: %v", err)
+				}
+				reused := order.AuthorizationObjects[0] == valid
+				if reused != tc.wantReused {
+					t.Fatalf("order %d: reused the valid authorization = %t, want %t",
+						i, reused, tc.wantReused)
+				}
+			}
+		})
 	}
 }
