@@ -380,3 +380,187 @@ func startMockTXTDNSServer(t *testing.T, records map[string][]string) (string, f
 		_ = conn.Close()
 	}
 }
+
+// TestResolveIP covers resolveIP on the custom resolver path (#586):
+// a non-NOERROR rcode from either family fails the lookup, while
+// NODATA (NOERROR with no answers) keeps the existing fallthrough.
+
+func TestResolveIP(t *testing.T) {
+	t.Parallel()
+
+	const name = "example.com"
+
+	testCases := []struct {
+		name       string
+		aaaaRcode  int
+		aaaaAnswer []string // IPv6 addresses; empty means NODATA
+		aRcode     int
+		aAnswer    []string // IPv4 addresses; empty means NODATA
+		expectErr  string   // substring of expected error; "" means success
+		expectAddr []string // expected result when expectErr == ""
+	}{
+		{
+			name:       "both families answer",
+			aaaaRcode:  dns.RcodeSuccess,
+			aaaaAnswer: []string{"2001:db8::1"},
+			aRcode:     dns.RcodeSuccess,
+			aAnswer:    []string{"192.0.2.1"},
+			// AAAA answers are appended before A answers.
+			expectAddr: []string{"2001:db8::1", "192.0.2.1"},
+		},
+		{
+			name:       "AAAA NODATA falls through to A",
+			aaaaRcode:  dns.RcodeSuccess,
+			aaaaAnswer: nil,
+			aRcode:     dns.RcodeSuccess,
+			aAnswer:    []string{"192.0.2.1"},
+			expectAddr: []string{"192.0.2.1"},
+		},
+		{
+			name:       "A NODATA keeps AAAA",
+			aaaaRcode:  dns.RcodeSuccess,
+			aaaaAnswer: []string{"2001:db8::1"},
+			aRcode:     dns.RcodeSuccess,
+			aAnswer:    nil,
+			expectAddr: []string{"2001:db8::1"},
+		},
+		{
+			name:      "AAAA SERVFAIL fails despite valid A",
+			aaaaRcode: dns.RcodeServerFailure,
+			aRcode:    dns.RcodeSuccess,
+			aAnswer:   []string{"192.0.2.1"},
+			expectErr: "SERVFAIL",
+		},
+		{
+			name:       "A SERVFAIL fails despite valid AAAA",
+			aaaaRcode:  dns.RcodeSuccess,
+			aaaaAnswer: []string{"2001:db8::1"},
+			aRcode:     dns.RcodeServerFailure,
+			expectErr:  "SERVFAIL",
+		},
+		{
+			name:      "NXDOMAIN is an error, not an empty result",
+			aaaaRcode: dns.RcodeNameError,
+			aRcode:    dns.RcodeNameError,
+			expectErr: "NXDOMAIN",
+		},
+		{
+			name:      "REFUSED is an error",
+			aaaaRcode: dns.RcodeRefused,
+			aRcode:    dns.RcodeSuccess,
+			aAnswer:   []string{"192.0.2.1"},
+			expectErr: "REFUSED",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			addr, shutdown := startMockIPDNSServer(t, tc.aaaaRcode, tc.aaaaAnswer, tc.aRcode, tc.aAnswer)
+			t.Cleanup(shutdown)
+
+			va := VAImpl{
+				customResolverAddr: addr,
+				dnsClient:          &dns.Client{Net: "tcp"},
+			}
+
+			addrs, err := va.resolveIP(name)
+			if tc.expectErr != "" {
+				if err == nil {
+					t.Fatalf("expected error containing %q, got success with addrs %v", tc.expectErr, addrs)
+				}
+				if !strings.Contains(err.Error(), tc.expectErr) {
+					t.Fatalf("unexpected error: got %q, want substring %q", err.Error(), tc.expectErr)
+				}
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("expected success, got error: %v", err)
+			}
+			if len(addrs) != len(tc.expectAddr) {
+				t.Fatalf("unexpected addrs: got %v, want %v", addrs, tc.expectAddr)
+			}
+			for i := range tc.expectAddr {
+				if addrs[i] != tc.expectAddr[i] {
+					t.Fatalf("unexpected addrs: got %v, want %v", addrs, tc.expectAddr)
+				}
+			}
+		})
+	}
+}
+
+func TestResolveIPLiteralPassthrough(t *testing.T) {
+	t.Parallel()
+
+	// An IP literal short-circuits before any DNS exchange, so no server
+	// is needed; the resolver address is never dialed.
+	va := VAImpl{
+		customResolverAddr: "127.0.0.1:1",
+		dnsClient:          &dns.Client{Net: "tcp"},
+	}
+
+	addrs, err := va.resolveIP("192.0.2.99")
+	if err != nil {
+		t.Fatalf("expected success, got error: %v", err)
+	}
+	if len(addrs) != 1 || addrs[0] != "192.0.2.99" {
+		t.Fatalf("unexpected addrs: got %v, want [192.0.2.99]", addrs)
+	}
+}
+
+// startMockIPDNSServer serves AAAA/A answers with per-family rcodes over
+// TCP on a loopback ephemeral port, mirroring startMockTXTDNSServer.
+func startMockIPDNSServer(t *testing.T, aaaaRcode int, aaaaAnswer []string, aRcode int, aAnswer []string) (string, func()) {
+	t.Helper()
+
+	mux := dns.NewServeMux()
+	mux.HandleFunc(".", func(w dns.ResponseWriter, req *dns.Msg) {
+		resp := new(dns.Msg)
+		resp.SetReply(req)
+		resp.Authoritative = true
+
+		for _, q := range req.Question {
+			switch q.Qtype {
+			case dns.TypeAAAA:
+				resp.Rcode = aaaaRcode
+				for _, ip := range aaaaAnswer {
+					resp.Answer = append(resp.Answer, &dns.AAAA{
+						Hdr:  dns.RR_Header{Name: q.Name, Rrtype: dns.TypeAAAA, Class: dns.ClassINET, Ttl: 60},
+						AAAA: net.ParseIP(ip),
+					})
+				}
+			case dns.TypeA:
+				resp.Rcode = aRcode
+				for _, ip := range aAnswer {
+					resp.Answer = append(resp.Answer, &dns.A{
+						Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+						A:   net.ParseIP(ip),
+					})
+				}
+			}
+		}
+
+		_ = w.WriteMsg(resp)
+	})
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to bind TCP listener: %v", err)
+	}
+
+	server := &dns.Server{
+		Listener: listener,
+		Handler:  mux,
+	}
+
+	go func() {
+		_ = server.ActivateAndServe()
+	}()
+
+	return listener.Addr().String(), func() {
+		_ = server.Shutdown()
+		_ = listener.Close()
+	}
+}
