@@ -883,6 +883,17 @@ func (va VAImpl) resolveIP(name string) ([]string, error) {
 		return nil, err
 	}
 
+	// A non-NOERROR rcode (SERVFAIL, NXDOMAIN, REFUSED, ...) is a resolver
+	// failure, not an empty answer. Fail the lookup the same way
+	// getTXTEntry does, instead of silently treating it as NODATA. This
+	// also means a partial failure (one family errors, the other answers)
+	// fails the whole lookup: both callers only dial addrs[0], so
+	// proceeding with the surviving family would mask the resolver error
+	// from the ACME client under test.
+	if inAAAA.Rcode != dns.RcodeSuccess {
+		return nil, fmt.Errorf("DNS lookup for %q returned an unsuccessful response: %s", name, dns.RcodeToString[inAAAA.Rcode])
+	}
+
 	for _, record := range inAAAA.Answer {
 		if t, ok := record.(*dns.AAAA); ok {
 			addrs = append(addrs, t.AAAA.String())
@@ -894,6 +905,10 @@ func (va VAImpl) resolveIP(name string) ([]string, error) {
 	inA, _, err := va.dnsClient.ExchangeContext(ctx, messageA, va.customResolverAddr)
 	if err != nil {
 		return nil, err
+	}
+
+	if inA.Rcode != dns.RcodeSuccess {
+		return nil, fmt.Errorf("DNS lookup for %q returned an unsuccessful response: %s", name, dns.RcodeToString[inA.Rcode])
 	}
 
 	for _, record := range inA.Answer {
